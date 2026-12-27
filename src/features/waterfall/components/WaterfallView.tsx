@@ -1,5 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useVirtualizer } from '@tanstack/react-virtual'
+import { useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react'
+import { defaultRangeExtractor, useVirtualizer } from '@tanstack/react-virtual'
 import { Zap } from 'lucide-react'
 import type { NormalizedEntry } from '../../../shared/types/har'
 import { useActiveHar, selectEntry, setHoveredEntry, useStore } from '../../../store'
@@ -19,19 +19,22 @@ function WaterfallRow({
   e,
   startMs,
   msPerPx,
-  selected,
+  position,
+  count,
+  tabStopRef,
   hovered,
-  onSelect,
-  onHover,
+  onMove,
 }: {
   e: NormalizedEntry
   startMs: number
   msPerPx: number
-  selected: boolean
+  position: number
+  count: number
+  tabStopRef?: Ref<HTMLDivElement>
   hovered: boolean
-  onSelect: () => void
-  onHover: (index: number | null) => void
+  onMove: (position: number) => void
 }) {
+  const openRequest = () => selectEntry(e.index)
   const offset = Math.max((e.startedAt - startMs) / msPerPx, 0)
   const segments: { key: string; ms: number; left: number; color: string }[] = []
   {
@@ -45,17 +48,42 @@ function WaterfallRow({
   }
   return (
     <div
+      ref={tabStopRef}
+      role="option"
+      aria-posinset={position + 1}
+      aria-setsize={count}
+      aria-selected={!!tabStopRef}
+      aria-label={`${e.method} ${e.url.full}, ${e.status}, ${formatMs(e.time)}`}
+      tabIndex={tabStopRef ? 0 : -1}
       className={cx(
         'grid grid-cols-[250px_1fr] border-b border-border/40 hover:bg-surface-2 cursor-pointer',
-        selected && 'bg-accent-dim/10',
-        hovered && !selected && 'bg-accent-dim/20',
+        'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+        hovered && 'bg-accent-dim/20',
         e.status >= 400 || e.error ? 'bg-err/[0.05]' : 'bg-surface',
       )}
-      onClick={onSelect}
-      onMouseEnter={() => onHover(e.index)}
-      onMouseLeave={() => onHover(null)}
+      onKeyDown={(event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return
+        const { key } = event
+        if (key === 'Enter' || key === ' ') {
+          event.preventDefault()
+          event.stopPropagation()
+          openRequest()
+          return
+        }
+        let next: number
+        if (key === 'ArrowDown') next = Math.min(position + 1, count - 1)
+        else if (key === 'ArrowUp') next = Math.max(position - 1, 0)
+        else if (key === 'Home') next = 0
+        else if (key === 'End') next = count - 1
+        else return
+        event.preventDefault()
+        onMove(next)
+      }}
+      onClick={openRequest}
+      onMouseEnter={() => setHoveredEntry(e.index)}
+      onMouseLeave={() => setHoveredEntry(null)}
     >
-      <div className="sticky left-0 z-10 flex min-w-0 items-center gap-1 border-r border-border bg-surface px-1.5" style={{ zIndex: 1 }}>
+      <div className="sticky left-0 z-1 flex min-w-0 items-center gap-1 border-r border-border bg-surface px-1.5 [outline:inherit] [outline-offset:inherit]">
         <MethodBadge method={e.method} />
         <StatusBadge status={e.status} />
         <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-text-dim" dir="ltr" title={e.url.full}>
@@ -89,7 +117,8 @@ export function WaterfallView() {
   const filterDevNoise = useStore((s) => s.filterDevNoise)
   const toggleDevNoise = useStore((s) => s.toggleDevNoise)
   const [msPerPx, setMsPerPx] = useState<number | null>(null)
-  const [selected, setSelected] = useState<number | null>(null)
+  const [cursor, setCursor] = useState<number | null>(null)
+  const activeRow = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const headerRef = useRef<HTMLDivElement>(null)
   const [containerW, setContainerW] = useState(900)
@@ -127,12 +156,24 @@ export function WaterfallView() {
     return () => ro.disconnect()
   }, [])
 
+  const tabStop = Math.min(cursor ?? 0, rows.length - 1)
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 23,
     overscan: 12,
+    rangeExtractor(range) {
+      // Keep the tab stop mounted across scrolling and jumps beyond overscan.
+      const indices = defaultRangeExtractor(range)
+      if (tabStop < indices[0]) indices.unshift(tabStop)
+      else if (tabStop > indices[indices.length - 1]) indices.push(tabStop)
+      return indices
+    },
   })
+
+  useLayoutEffect(() => {
+    if (cursor !== null) activeRow.current?.focus({ preventScroll: true })
+  }, [cursor])
 
   if (!active) return <Empty message="Load a HAR file to see the waterfall" />
 
@@ -142,9 +183,9 @@ export function WaterfallView() {
 
   const zoom = (direction: 'in' | 'out') => setMsPerPx((v) => zoomScale(v ?? scale, direction))
 
-  const jumpToEntry = (e: NormalizedEntry) => {
-    setSelected(e.index)
-    selectEntry(e.index)
+  const moveTo = (position: number) => {
+    virtualizer.scrollToIndex(position)
+    setCursor(position)
   }
 
   return (
@@ -227,6 +268,9 @@ export function WaterfallView() {
 
       <div
         ref={scrollRef}
+        role="listbox"
+        aria-label="Waterfall requests"
+        tabIndex={-1}
         className="min-h-0 flex-1 overflow-auto"
         onScroll={(e) => {
           if (headerRef.current) {
@@ -249,10 +293,11 @@ export function WaterfallView() {
                   e={e}
                   startMs={startMs}
                   msPerPx={scale}
-                  selected={selected === e.index}
+                  position={vi.index}
+                  count={rows.length}
+                  tabStopRef={vi.index === tabStop ? activeRow : undefined}
                   hovered={hoveredEntry === e.index}
-                  onSelect={() => jumpToEntry(e)}
-                  onHover={setHoveredEntry}
+                  onMove={moveTo}
                 />
               </div>
             )
